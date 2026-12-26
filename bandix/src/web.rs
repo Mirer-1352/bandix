@@ -276,15 +276,10 @@ mod geoip_http_tests {
                 handle_connection(stream, router.clone()).await.unwrap();
             }
         });
-        let client = reqwest::Client::new();
-        let status: serde_json::Value = client
-            .get(format!("http://{address}/api/geoip/status"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.get(format!("http://{address}/api/geoip/status")).send().await.unwrap();
+        assert_eq!(response.headers()["connection"], "close");
+        let status: serde_json::Value = response.json().await.unwrap();
         assert_eq!(status["data"]["enabled"], false);
         for (action, expected_status) in [
             (serde_json::json!({"action":"enable","enabled":true}), 400),
@@ -298,6 +293,7 @@ mod geoip_http_tests {
                 .await
                 .unwrap();
             assert_eq!(response.status().as_u16(), expected_status);
+            assert_eq!(response.headers()["connection"], "close");
             let body: serde_json::Value = response.json().await.unwrap();
             assert_eq!(body["status"], if expected_status == 200 { "success" } else { "error" });
         }

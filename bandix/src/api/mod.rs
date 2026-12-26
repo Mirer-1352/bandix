@@ -222,8 +222,9 @@ pub async fn send_http_response(stream: &mut TcpStream, response: &HttpResponse)
         _ => "UNKNOWN",
     };
 
+    // handle_connection processes exactly one request before dropping the stream.
     let http_response = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nConnection: close\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
         response.status,
         status_text,
         response.content_type,
