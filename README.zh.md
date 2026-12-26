@@ -6,6 +6,7 @@ Bandix 是一个基于 eBPF 技术的网络流量监控工具，使用 Rust 开�
 
 ## 主要功能
 
+- **[设备事件推送](DEVICE_EVENTS.md)**：通过 `--traffic-event-url` 推送上下线及接入接口变化，包含桥端口、Wi-Fi 信道、频率和频段。已有 LuCI 推送地址可继续使用。
 - **基于 eBPF 技术**：高效监控网络流量，无需修改内核代码
 - **多模块监控**：支持流量监控、连接统计和 DNS 监控
 - **双模式界面**：支持终端和 Web 界面显示模式
@@ -14,7 +15,7 @@ Bandix 是一个基于 eBPF 技术的网络流量监控工具，使用 Rust 开�
 - **连接统计**：监控每个设备的 TCP/UDP 连接及状态跟踪
 - **MAC 地址识别**：自动关联 IP 地址与 MAC 地址
 - **定时限速**：为设备设置基于时间的限速规则，支持灵活调度
-- **流量配额**：按设备设置每分钟、每小时、每天、每周、每月和累计 WAN 流量上限，超限后自动断网
+- **流量配额**：按设备独立设置 WAN 上传、下载的每分钟、每小时、每天、每周、每月和累计流量上限，超限只阻断对应方向，同时兼容合计配额
 - **主机名绑定**：自定义设备主机名映射，便于设备识别
 - **高性能**：使用 Rust 和 eBPF 确保监控时对系统性能影响最小
 
@@ -47,6 +48,7 @@ sudo ./bandix --iface <网络接口名称> [选项]
 ### 命令行参数
 
 - **--iface**: 要监控的网络接口（必需）
+- **--host**: Web 服务器监听的 IPv4 或 IPv6 地址。调试版和发布版均默认为 `127.0.0.1`。使用 `0.0.0.0` 或 `::` 可监听所有 IPv4 或 IPv6 接口。
 - **--port**: Web 服务器监听端口。默认值：`8686`
 - **--data-dir**: 数据目录（环形文件和限速配置将存储在此处）。默认值：`bandix-data`
 - **--log-level**: 日志级别：trace, debug, info, warn, error（默认：info）。Web 和 DNS 日志始终为 DEBUG 级别。
@@ -87,6 +89,26 @@ sudo ./bandix --iface br-lan --tc-priority 10 --enable-traffic
 
 ## API 接口
 
+### 系统信息 API
+
+#### GET /api/system/info
+
+只读接口，仅返回当前运行的 Bandix Server 版本号。版本在编译时从 `bandix/Cargo.toml` 获取，不依赖监控模块是否启用。其他 HTTP 方法返回 405。
+
+```sh
+curl http://127.0.0.1:8686/api/system/info
+```
+
+```json
+{
+  "status": "success",
+  "data": {
+    "version": "0.12.11"
+  },
+  "message": null
+}
+```
+
 ### 流量监控 API
 
 #### GET /api/traffic/devices
@@ -104,6 +126,9 @@ sudo ./bandix --iface br-lan --tc-priority 10 --enable-traffic
         "mac": "00:11:22:33:44:55",
         "host": "我的设备",
         "conn": "wifi",
+        "uplink": "phy2-ap0",
+        "w_ch": 5,
+        "w_freq": 5975,
         "t_rx_b": 1024,
         "t_tx_b": 2048,
         "t_rx_r": 100,
@@ -126,6 +151,38 @@ sudo ./bandix --iface br-lan --tc-priority 10 --enable-traffic
 ```
 
 **字段说明：** `d`=设备列表；`ip4`=IPv4；`ip6`=IPv6 地址列表；`host`=主机名；`conn`=连接类型(wifi/wired/router)；`t_rx_b`/`t_tx_b`=总收/发字节；`t_rx_r`/`t_tx_r`=总收/发速率；`w_rx_l`/`w_tx_l`=WAN 限速；`l_rx_b`/`l_tx_b`=LAN 字节；`l_rx_r`/`l_tx_r`=LAN 速率；`w_rx_b`/`w_tx_b`=WAN 字节；`w_rx_r`/`w_tx_r`=WAN 速率；`last`=最后在线时间戳(ms)。
+
+`uplink` 为接入接口名；`w_ch` 为 Wi-Fi 主信道号；`w_freq` 为主信道实际频率（MHz），非 Wi-Fi 或无法读取时为 `0`。频率取自 `iw dev <接口> info`，与信道号一起每约 30 秒刷新。客户端应依据 `w_freq` 判断频段：不同频段的信道号会重叠，例如 6 GHz 的信道 5 为 5975 MHz，不能仅凭 `w_ch=5` 判断为 2.4 GHz。旧服务端缺少 `w_freq` 时应将频段视为未知。
+
+#### DELETE /api/traffic/devices/batch
+
+按 MAC 地址批量删除设备，清理范围与单设备删除接口 `DELETE /api/traffic/devices`（请求体 `{"mac":"00:11:22:33:44:55"}`）相同：设备记录、实时和长期流量历史、主机名绑定、限速白名单、定时限速、流量配额及用量、eBPF 流量和限制状态。DNS 查询记录不在清理范围内。
+
+```sh
+curl -X DELETE http://127.0.0.1:8686/api/traffic/devices/batch \
+  -H 'Content-Type: application/json' \
+  -d '{"macs":["00:11:22:33:44:55","00:11:22:33:44:66"]}'
+```
+
+**响应示例（HTTP 200）：**
+
+```json
+{
+  "status": "success",
+  "data": {
+    "deleted": ["00:11:22:33:44:55"],
+    "not_found": ["00:11:22:33:44:66"],
+    "failed": []
+  },
+  "message": null
+}
+```
+
+- `macs` 必须包含 1–1000 个 MAC 地址。缺少请求体、JSON 格式错误、空列表、超出上限或任意 MAC 无效时返回 HTTP 400，且不会删除任何设备。
+- MAC 地址按解析后的值去重（不区分十六进制字母大小写），响应地址统一为小写；各结果列表保留请求顺序。
+- 合法请求返回 HTTP 200；`deleted` 为删除成功的地址，`not_found` 为不存在的地址，`failed` 为清理失败的条目（`{"mac":"...","message":"..."}`）。顶层 `success` 表示批次已处理，调用方需要检查 `failed`。
+- 逐项执行，某项失败后继续处理其余设备。删除不具有事务性，失败项可能已有部分数据被清理。
+- 在线设备可能被后台监控重新发现；删除操作不会阻止设备联网。
 
 #### GET /api/traffic/limits/schedule
 获取所有设备的定时限速设置。
@@ -188,13 +245,30 @@ sudo ./bandix --iface br-lan --tc-priority 10 --enable-traffic
 }
 ```
 
+流量及字节速度按 1024 换算，标为 KiB、MiB、GiB 和 KiB/s、MiB/s、GiB/s；比特速度按 1000 换算，标为 kbps、Mbps、Gbps。API 仍使用原始字节数或字节/秒，已有配额、限速及用量不变。
+
 #### GET /api/traffic/quotas
 
-获取所有设备的流量配额、当前用量及阻断状态。配额只统计 WAN 下载与上传之和；分钟、小时、天、周、月按路由器本地时间重置（每周从周一开始），累计总量不自动重置。
+响应包含 `data.supports_directional: true` 和 `data.supports_quota_modes: true`。后者表示支持互斥的配额模式，无配额记录时也可检测。每条配额的 `mode` 返回 `combined`（合计）或 `directional`（独立）。
+
+获取所有设备的流量配额、当前用量及阻断状态。`upload`、`download` 分别统计 WAN 上传和下载，包含对应的上限、`*_used_bytes` 用量、`blocked` 和 `exceeded_periods`。顶层字段仍表示原有的上传与下载合计；顶层 `blocked` 表示至少一个方向受阻断，顶层 `exceeded_periods` 只列出达到的合计配额。分钟、小时、天、周、月按路由器本地时间重置（每周从周一开始），累计总量不自动重置。
 
 #### POST /api/traffic/quotas
 
 新增或更新设备配额。单位均为字节，`0` 表示该周期不限制。首次为设备创建配额后开始累计用量；更新配额会保留已有用量。
+
+默认使用 `mode: "combined"`（合计模式），旧客户端不传模式时同样按合计处理。要独立配置上传、下载配额，需指定 `mode: "directional"` 并使用 `upload` 和 `download`。两者均支持 `minute_bytes`、`hourly_bytes`、`daily_bytes`、`weekly_bytes`、`monthly_bytes`、`total_bytes`；提供某个方向对象时，其内部未填写的周期默认为 `0`。例如每天允许上传 1 GiB、下载 5 GiB：
+
+```json
+{
+  "mac": "00:11:22:33:44:55",
+  "mode": "directional",
+  "upload": { "daily_bytes": 1073741824 },
+  "download": { "daily_bytes": 5368709120 }
+}
+```
+
+独立模式下未提供的方向保留当前上限；`{ "mode": "directional", "upload": {} }` 会清除上传限制，但不清除用量。合计模式下未提供的顶层上限保留原值。保存任一模式都会清除另一模式的上限，并保留全部用量计数，两种模式不会同时生效。以下旧版合计配额请求继续兼容：
 
 ```json
 {
@@ -208,7 +282,9 @@ sudo ./bandix --iface br-lan --tc-priority 10 --enable-traffic
 }
 ```
 
-也可使用 `PUT` 提交相同请求。达到任一非零上限后，设备的 IPv4/IPv6 WAN 上传和下载都会被阻断；LAN 通信不受影响。配额通过 TC eBPF 中的 WAN 累计字节绝对阈值逐包检查，不再等待用户态的一秒采样周期。跨过阈值的当前数据包会放行，后续数据包立即丢弃，因此通常只会超出约一个数据包；多队列并发处理时可能是少量同时处理的数据包。
+也可使用 `PUT` 提交相同请求。上传超额只阻断 WAN 上传，下载超额只阻断 WAN 下载；合计配额超额阻断两个方向。服务端强制两种模式互斥，即使客户端同时提交两组上限，也只保留所选模式的上限。IPv4/IPv6 均支持，LAN 通信不受影响。配额通过 TC eBPF 中的 WAN 累计字节绝对阈值逐包检查，不再等待用户态的一秒采样周期。跨过阈值的当前数据包会放行，后续数据包立即丢弃，因此通常只会超出约一个数据包；多队列并发处理时可能是少量同时处理的数据包。
+
+上限和各方向用量以版本 2 格式持久保存，重启后恢复。版本 1 文件会自动迁移，保留原合计上限和用量；由于无法准确拆分历史合计用量，上传、下载独立计数从 `0` 开始。旧版客户端仍可管理合计配额；独立设置需要客户端明确选择独立模式并发送方向对象。未保存模式的旧记录加载时默认合计，并清除非当前模式的上限。旧服务端可继续使用原有合计字段；客户端应先检查 `supports_quota_modes` 再开放独立模式。
 
 #### DELETE /api/traffic/quotas
 

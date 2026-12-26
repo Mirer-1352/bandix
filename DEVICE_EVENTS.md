@@ -1,5 +1,19 @@
 # Device event payloads
 
+## 设备推送（中文）
+
+沿用 LuCI 的 `traffic_event_url` 或命令行 `--traffic-event-url`。留空时关闭推送。
+推送使用 HTTP POST JSON，接收端需要允许下列事件及新增字段。
+
+- `online` 和 `offline` 保留原六个字段，另带 `uplink`（当前桥端口）、`wifi_channel`（信道）、`wifi_frequency_mhz`（主频率，MHz）和 `wifi_band`（频段）。
+- 持续在线的设备从一个已知端口换到另一个端口时发 `uplink_changed`。只有这个事件带 `previous_uplink`（原端口），`uplink` 为新端口。
+- 首次采样静默。首次发现端口、桥表暂时丢失、仅信道变化均不报切换。离线或删除设备后清除端口记录，重连只报上线。
+- 未知的数字为 `0`，未知的字符串为空串。离线时桥表记录可能已消失，此时没有可报告的当前端口。信道和频率与设备列表共用本机 `iw` 数据，频段由频率判断。
+- 每 30 秒采样。端口反映主路由看到的接入位置。外接 AP 后面的终端可能显示为有线，同端口内的 Mesh 漫游无法识别。
+- 在线判断仍基于 IPv4 邻居，`STALE` 继续视为在线。读取命令失败则跳过事件判断。同一 MAC 有多个地址时，任一地址在线即视为在线。
+
+## HTTP interface
+
 The configured device event URL receives HTTP POST JSON. Existing fields
 (`ts_ms`, `event`, `mac`, `ip`, `hostname`, `connection_type`) are retained.
 
@@ -46,8 +60,9 @@ from online/offline events.
   port are invisible; a backhaul path change can also change the observed port.
 - Local Wi-Fi details may be unavailable after disconnection. A channel change
   alone does not trigger an event.
-- Existing IPv4-neighbor online detection is unchanged, including its treatment
-  of STALE entries as online. This change does not fix stale online indicators.
+- IPv4 neighbors in REACHABLE, STALE, DELAY or PROBE count as online. Any online
+  address keeps a MAC online. A failed IPv4 neighbor command skips the sample.
+  Cached STALE entries can still delay offline detection.
 - Receivers with strict schemas must allow the additional fields and event type.
 
 ## Validation
@@ -55,8 +70,8 @@ from online/offline events.
 With the project's Rust/eBPF build dependencies installed:
 
 ```sh
-cargo test -p bandix --bin bandix device::tests
+cargo test -p bandix --bin bandix device::
 ```
 
-Tests cover port changes, missing entries, repeated observations, disconnects,
-reconnects, radio frequency parsing, and serialization of device details.
+Tests include a loopback HTTP receiver, port changes, missing entries,
+disconnects, reconnects, deletion, IPv4 aliases, and overlapping Wi-Fi channels.

@@ -1,0 +1,99 @@
+name: Bandix x86_64 musl
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['release/**']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      TARGET: x86_64-unknown-linux-musl
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and check event code formatting
+        run: |
+          version=$(awk -F '"' '/^channel =/ {print $2}' rust-toolchain.toml)
+          rustup toolchain install "$version" --profile minimal --component rustfmt,rust-src,rust-analyzer --target "$TARGET"
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustfmt --edition 2021 --check bandix/src/device.rs bandix/src/command.rs
+          rustc -Vv
+          rustc +nightly -Vv
+
+      - name: Install the x86_64 musl toolchain and eBPF linker
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 -o cross.tgz https://github.com/timsaya/musl-cc/releases/download/v0.1.0/x86_64-linux-musl-cross.tgz
+          echo 'c5d410d9f82a4f24c549fe5d24f988f85b2679b452413a9f7e5f7b956f2fe7ea  cross.tgz' | sha256sum -c -
+          tar -xzf cross.tgz
+          ./x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc --version
+          echo "$RUNNER_TEMP/x86_64-linux-musl-cross/bin" >> "$GITHUB_PATH"
+          cd "$GITHUB_WORKSPACE"
+          cargo install bpf-linker@0.10.2 --locked
+
+      - name: Test default workspace members including HTTP event delivery
+        run: |
+          if [[ ! -f Cargo.lock ]]; then cargo generate-lockfile; fi
+          cargo test --locked
+
+      - name: Build static release with embedded eBPF
+        run: cargo build --locked --release --bin bandix --target "$TARGET"
+
+      - name: Smoke test and package
+        run: |
+          version=$(awk -F '"' '/^version =/ {print $2}' bandix/Cargo.toml)
+          package="bandix-${version/+/-}-$TARGET"
+          mkdir -p "$RUNNER_TEMP/$package" release
+          install -m 755 "target/$TARGET/release/bandix" "$RUNNER_TEMP/$package/bandix"
+          cp LICENSE README.md README.zh.md DEVICE_EVENTS.md Cargo.lock "$RUNNER_TEMP/$package/"
+          (
+            cd "$RUNNER_TEMP/$package"
+            file bandix
+            readelf -h bandix | grep 'Advanced Micro Devices X86-64'
+            if readelf -l bandix | grep INTERP || readelf -d bandix | grep NEEDED; then
+              echo 'Unexpected dynamic dependency'
+              exit 1
+            fi
+            ./bandix --version | grep -Fx "bandix $version"
+            ./bandix --help > "$RUNNER_TEMP/help.txt"
+            grep -F -- '--traffic-event-url' "$RUNNER_TEMP/help.txt"
+            grep -F 'uplink_changed' "$RUNNER_TEMP/help.txt"
+            {
+              echo "https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+              echo "https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+              ./bandix --version
+              echo "cargo build --locked --release --bin bandix --target $TARGET"
+              (cd "$GITHUB_WORKSPACE" && rustc -Vv && rustc +nightly -Vv)
+              x86_64-linux-musl-gcc --version
+              cargo install --list | grep '^bpf-linker v'
+              sha256sum bandix Cargo.lock
+            } > BUILD.txt
+            cat BUILD.txt
+          )
+          cd release
+          tar --owner=0 --group=0 --numeric-owner -czf "$package.tar.gz" -C "$RUNNER_TEMP" "$package"
+          sha256sum "$package.tar.gz" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          mkdir "$RUNNER_TEMP/check"
+          tar -xzf "$package.tar.gz" -C "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/$package/bandix" --version
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: bandix-x86_64
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

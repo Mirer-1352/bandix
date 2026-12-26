@@ -1,9 +1,11 @@
+mod events;
+
+use self::events::{NeighborEventPayload, NeighborEvents};
 use crate::command::SubnetInfo;
 use anyhow::Result;
 use log;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -146,20 +148,41 @@ impl UnifiedDevice {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WifiRadioInfo {
+    pub channel: u32,
+    pub frequency_mhz: u32,
+}
+
+impl WifiRadioInfo {
+    fn from_iw_info(output: &str) -> Option<Self> {
+        let channel_info = output.lines().find_map(|line| line.trim().strip_prefix("channel "))?;
+        let channel = channel_info.split_whitespace().next()?.parse::<u32>().ok()?;
+        if channel == 0 {
+            return None;
+        }
+        // Keep the primary frequency, not center1/center2. Channel numbers alone
+        // overlap across 2.4, 5 and 6 GHz and cannot identify the band.
+        let frequency_mhz = channel_info
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(" MHz)"))
+            .and_then(|(frequency, _)| frequency.trim().parse().ok())
+            .unwrap_or(0);
+        Some(Self { channel, frequency_mhz })
+    }
+}
+
 pub struct DeviceManager {
     devices: Arc<Mutex<HashMap<[u8; 6], UnifiedDevice>>>,
     iface: String,
     subnet_info: SubnetInfo,
     allowed_ipv4_subnets: Vec<([u8; 4], [u8; 4])>,
     hostname_bindings: Arc<Mutex<HashMap<[u8; 6], String>>>,
-    neighbor_ipv4_online: Arc<Mutex<HashMap<[u8; 6], bool>>>,
-    neighbor_initialized: Arc<AtomicBool>,
-    neighbor_uplinks: Arc<Mutex<HashMap<[u8; 6], String>>>,
+    neighbor_events: Mutex<NeighborEvents>,
     wifi_macs: Arc<Mutex<HashSet<[u8; 6]>>>,
     wired_macs: Arc<Mutex<HashSet<[u8; 6]>>>,
     bridge_port_map: Arc<Mutex<HashMap<[u8; 6], String>>>,
-    wifi_channel_map: Arc<Mutex<HashMap<String, u32>>>,
-    wifi_frequency_map: Arc<Mutex<HashMap<String, u32>>>,
+    wifi_radio_map: Arc<Mutex<HashMap<String, WifiRadioInfo>>>,
     exclude_iface_device: bool,
 }
 
@@ -177,14 +200,11 @@ impl DeviceManager {
             subnet_info,
             allowed_ipv4_subnets,
             hostname_bindings,
-            neighbor_ipv4_online: Arc::new(Mutex::new(HashMap::new())),
-            neighbor_initialized: Arc::new(AtomicBool::new(false)),
-            neighbor_uplinks: Arc::new(Mutex::new(HashMap::new())),
+            neighbor_events: Mutex::default(),
             wifi_macs: Arc::new(Mutex::new(HashSet::new())),
             wired_macs: Arc::new(Mutex::new(HashSet::new())),
             bridge_port_map: Arc::new(Mutex::new(HashMap::new())),
-            wifi_channel_map: Arc::new(Mutex::new(HashMap::new())),
-            wifi_frequency_map: Arc::new(Mutex::new(HashMap::new())),
+            wifi_radio_map: Arc::new(Mutex::new(HashMap::new())),
             exclude_iface_device,
         }
     }
@@ -230,7 +250,7 @@ impl DeviceManager {
                                                 let url = url.clone();
                                                 let client = http.clone();
                                                 tokio::spawn(async move {
-                                                    match client.post(&url).json(&payload).send().await {
+                                                    match payload.post(&client, &url).await {
                                                         Ok(resp) => {
                                                             if !resp.status().is_success() {
                                                                 log::warn!(
@@ -319,70 +339,21 @@ impl DeviceManager {
 
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
 
-        let new_ipv4_online = self.read_ipv4_neighbor_online_map()?;
-        let old_ipv4_online = {
-            let guard = self.neighbor_ipv4_online.lock().unwrap();
-            guard.clone()
-        };
-
-        {
-            let mut guard = self.neighbor_ipv4_online.lock().unwrap();
-            *guard = new_ipv4_online.clone();
-        }
-
-        let already = self.neighbor_initialized.swap(true, Ordering::Relaxed);
-        let uplink_changes = track_uplink_changes(
-            &mut self.neighbor_uplinks.lock().unwrap(),
-            &old_ipv4_online,
-            &new_ipv4_online,
-            &self.get_bridge_port_map_snapshot(),
-        );
-        if !already {
-            return Ok(Vec::new());
-        }
-
-        let mut out = Vec::new();
-        for (mac, previous_uplink, uplink) in uplink_changes {
-            let ct = self.resolve_connection_type(&mac);
-            if let Some(mut payload) = self.build_neighbor_event_payload(&mac, "uplink_changed", now_ms, ct) {
-                payload.previous_uplink = Some(previous_uplink);
-                payload.uplink = uplink;
-                out.push(payload);
-            }
-        }
-
-        for (mac, now_online) in new_ipv4_online.iter() {
-            let prev_online = old_ipv4_online.get(mac).copied().unwrap_or(false);
-            if prev_online != *now_online {
-                let event = if *now_online { "online" } else { "offline" };
-                let ct = self.resolve_connection_type(mac);
-                if let Some(p) = self.build_neighbor_event_payload(mac, event, now_ms, ct) {
-                    out.push(p);
-                }
-            }
-        }
-
-        for mac in old_ipv4_online.keys() {
-            if !new_ipv4_online.contains_key(mac) {
-                let prev_online = old_ipv4_online.get(mac).copied().unwrap_or(false);
-                if prev_online {
-                    let ct = self.resolve_connection_type(mac);
-                    if let Some(p) = self.build_neighbor_event_payload(mac, "offline", now_ms, ct) {
-                        out.push(p);
-                    }
-                }
-            }
-        }
-
-        Ok(out)
+        let online = self.read_ipv4_neighbor_online_map()?;
+        Ok(self.collect_neighbor_events(&online, now_ms))
     }
 
     fn read_ipv4_neighbor_online_map(&self) -> Result<HashMap<[u8; 6], bool>> {
-        let mut out: HashMap<[u8; 6], bool> = HashMap::new();
-
         let output = std::process::Command::new("ip")
             .args(["-4", "neigh", "show", "dev", &self.iface])
             .output()?;
+        self.parse_ipv4_neighbor_online_map(&output)
+    }
+
+    fn parse_ipv4_neighbor_online_map(&self, output: &std::process::Output) -> Result<HashMap<[u8; 6], bool>> {
+        // A failed sample must not turn every online device into an offline event.
+        anyhow::ensure!(output.status.success(), "Failed to read IPv4 neighbor table");
+        let mut out: HashMap<[u8; 6], bool> = HashMap::new();
 
         let output_str = String::from_utf8_lossy(&output.stdout);
         for line in output_str.lines() {
@@ -408,7 +379,8 @@ impl DeviceManager {
                         if Self::is_special_mac_address(&mac) {
                             continue;
                         }
-                        out.insert(mac, online);
+                        // Multiple IPv4 aliases can have different neighbor states.
+                        out.entry(mac).and_modify(|value| *value |= online).or_insert(online);
                     }
                 }
             }
@@ -587,8 +559,8 @@ impl DeviceManager {
         self.bridge_port_map.lock().unwrap().clone()
     }
 
-    pub fn get_wifi_channel_map_snapshot(&self) -> HashMap<String, u32> {
-        self.wifi_channel_map.lock().unwrap().clone()
+    pub fn get_wifi_radio_map_snapshot(&self) -> HashMap<String, WifiRadioInfo> {
+        self.wifi_radio_map.lock().unwrap().clone()
     }
 
     pub fn get_interface_mac(&self) -> [u8; 6] {
@@ -602,7 +574,10 @@ impl DeviceManager {
 
         let bridge_map = self.bridge_port_map.lock().unwrap();
         if let Some(iface_name) = bridge_map.get(mac) {
-            return if iface_name.contains("phy") || iface_name.contains("wlan") {
+            return if self.wifi_radio_map.lock().unwrap().contains_key(iface_name)
+                || iface_name.contains("phy")
+                || iface_name.contains("wlan")
+            {
                 "wifi".to_string()
             } else {
                 "wired".to_string()
@@ -628,9 +603,7 @@ impl DeviceManager {
         let mut devices = self.devices.lock().unwrap();
         let removed = devices.remove(mac).is_some();
         if removed {
-            let mut neighbor = self.neighbor_ipv4_online.lock().unwrap();
-            neighbor.remove(mac);
-            self.neighbor_uplinks.lock().unwrap().remove(mac);
+            self.neighbor_events.lock().unwrap().forget(mac);
         }
         removed
     }
@@ -705,7 +678,7 @@ impl DeviceManager {
         }
 
         self.refresh_bridge_port_map();
-        self.refresh_wifi_channel_map();
+        self.refresh_wifi_radio_map();
     }
 
     fn refresh_bridge_port_map(&self) {
@@ -767,49 +740,35 @@ impl DeviceManager {
         *guard = new_map;
     }
 
-    fn refresh_wifi_channel_map(&self) {
+    fn refresh_wifi_radio_map(&self) {
         let brif_path = format!("/sys/class/net/{}/brif", self.iface);
         let members = match std::fs::read_dir(&brif_path) {
             Ok(entries) => entries
                 .filter_map(|e| e.ok())
                 .map(|e| e.file_name().to_string_lossy().to_string())
                 .collect::<Vec<String>>(),
-            Err(_) => return,
+            Err(_) => {
+                self.wifi_radio_map.lock().unwrap().clear();
+                return;
+            }
         };
 
-        let mut new_map: HashMap<String, u32> = HashMap::new();
-        let mut frequency_map: HashMap<String, u32> = HashMap::new();
+        let mut new_map = HashMap::new();
         for member in members {
-            if !member.contains("phy") && !member.contains("wlan") {
-                continue;
-            }
+            // Probe bridge members rather than assuming driver-specific names.
+            // iw returns an error for Ethernet interfaces.
             if let Ok(output) = std::process::Command::new("iw").args(["dev", &member, "info"]).output() {
                 if output.status.success() {
                     let stdout = String::from_utf8_lossy(&output.stdout);
-                    for line in stdout.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("channel ") {
-                            if let Some(ch_str) = trimmed.strip_prefix("channel ") {
-                                if let Some(ch_num) = ch_str.split_whitespace().next() {
-                                    if let Ok(ch) = ch_num.parse::<u32>() {
-                                        new_map.insert(member.clone(), ch);
-                                    }
-                                }
-                            }
-                            if let Some(frequency) = parse_wifi_frequency(trimmed) {
-                                frequency_map.insert(member.clone(), frequency);
-                            }
-                            break;
-                        }
+                    if let Some(radio) = WifiRadioInfo::from_iw_info(&stdout) {
+                        new_map.insert(member, radio);
                     }
                 }
             }
         }
 
-        let mut guard = self.wifi_channel_map.lock().unwrap();
+        let mut guard = self.wifi_radio_map.lock().unwrap();
         *guard = new_map;
-        drop(guard);
-        *self.wifi_frequency_map.lock().unwrap() = frequency_map;
     }
 
     fn read_all_neighbor_macs(&self) -> HashSet<[u8; 6]> {
@@ -895,148 +854,55 @@ impl DeviceManager {
     }
 }
 
-#[derive(serde::Serialize)]
-struct NeighborEventPayload {
-    ts_ms: u64,
-    event: String,
-    mac: String,
-    ip: String,
-    hostname: String,
-    connection_type: String,
-    uplink: String,
-    wifi_channel: u32,
-    wifi_frequency_mhz: u32,
-    wifi_band: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    previous_uplink: Option<String>,
-}
-
-// Keep the last known port while online: a missing FDB entry is not a move.
-// Reset after offline so reconnecting emits online, not an extra move event.
-fn track_uplink_changes(
-    known: &mut HashMap<[u8; 6], String>,
-    previous_online: &HashMap<[u8; 6], bool>,
-    online: &HashMap<[u8; 6], bool>,
-    ports: &HashMap<[u8; 6], String>,
-) -> Vec<([u8; 6], String, String)> {
-    known.retain(|mac, _| online.get(mac) == Some(&true));
-    let mut changes = Vec::new();
-    for (mac, is_online) in online {
-        if !is_online {
-            continue;
-        }
-        if previous_online.get(mac) != Some(&true) {
-            known.remove(mac);
-        }
-        if let Some(port) = ports.get(mac).filter(|port| !port.is_empty()) {
-            if let Some(old) = known.insert(*mac, port.clone()) {
-                if old != *port && previous_online.get(mac) == Some(&true) {
-                    changes.push((*mac, old, port.clone()));
-                }
-            }
-        }
-    }
-    changes
-}
-
-// iw reports e.g. "channel 36 (5180 MHz), width: 80 MHz, ...".
-fn parse_wifi_frequency(line: &str) -> Option<u32> {
-    let (_, rest) = line.split_once('(')?;
-    let (frequency, _) = rest.split_once(" MHz)")?;
-    frequency.trim().parse().ok()
-}
-
-fn wifi_band_from_frequency(frequency: u32) -> &'static str {
-    match frequency {
-        2400..=2500 => "2.4 GHz",
-        4900..=5924 => "5 GHz",
-        5925..=7125 => "6 GHz",
-        57000..=71000 => "60 GHz",
-        _ => "",
-    }
-}
-
-impl DeviceManager {
-    fn build_neighbor_event_payload(
-        &self,
-        mac: &[u8; 6],
-        event: &str,
-        ts_ms: u64,
-        connection_type: String,
-    ) -> Option<NeighborEventPayload> {
-        let device = self.get_device_by_mac(mac)?;
-        let uplink = self.bridge_port_map.lock().unwrap().get(mac).cloned().unwrap_or_default();
-        let (wifi_channel, wifi_frequency_mhz) = if connection_type == "wifi" {
-            let channel = self.wifi_channel_map.lock().unwrap().get(&uplink).copied().unwrap_or(0);
-            let frequency = self.wifi_frequency_map.lock().unwrap().get(&uplink).copied().unwrap_or(0);
-            (channel, frequency)
-        } else {
-            (0, 0)
-        };
-        let ipv4 = device.get_current_ipv4();
-        let ip = format!("{}.{}.{}.{}", ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
-        Some(NeighborEventPayload {
-            ts_ms,
-            event: event.to_string(),
-            mac: crate::utils::format_utils::format_mac(mac),
-            ip,
-            hostname: device.hostname,
-            connection_type,
-            uplink,
-            wifi_channel,
-            wifi_frequency_mhz,
-            wifi_band: wifi_band_from_frequency(wifi_frequency_mhz).to_string(),
-            previous_uplink: None,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn uplink_tracking_handles_roaming_gaps_and_reconnects() {
-        let mac = [2, 0, 0, 0, 0, 2];
-        let online = HashMap::from([(mac, true)]);
-        let empty = HashMap::new();
-        let eth2 = HashMap::from([(mac, "eth2".to_string())]);
-        let eth3 = HashMap::from([(mac, "eth3".to_string())]);
-        let mut known = HashMap::new();
-        assert!(track_uplink_changes(&mut known, &empty, &online, &eth2).is_empty());
-        assert!(track_uplink_changes(&mut known, &online, &online, &eth2).is_empty());
-        assert!(track_uplink_changes(&mut known, &online, &online, &HashMap::new()).is_empty());
-        assert_eq!(track_uplink_changes(&mut known, &online, &online, &eth3), vec![(mac, "eth2".into(), "eth3".into())]);
-        assert!(track_uplink_changes(&mut known, &online, &online, &eth3).is_empty());
-        let offline = HashMap::from([(mac, false)]);
-        assert!(track_uplink_changes(&mut known, &online, &offline, &eth3).is_empty());
-        assert!(known.is_empty());
-        assert!(track_uplink_changes(&mut known, &offline, &online, &eth2).is_empty());
-        assert!(track_uplink_changes(&mut known, &online, &empty, &eth2).is_empty());
-        assert!(known.is_empty());
-    }
-
-    #[test]
-    fn wifi_frequency_parsing_and_bands() {
-        for (line, frequency, band) in [
-            ("channel 1 (2412 MHz), width: 20 MHz", 2412, "2.4 GHz"),
-            ("channel 36 (5180 MHz), width: 80 MHz, center1: 5210 MHz", 5180, "5 GHz"),
-            ("channel 1 (5955 MHz), width: 20 MHz", 5955, "6 GHz"),
-        ] {
-            assert_eq!(parse_wifi_frequency(line), Some(frequency));
-            assert_eq!(wifi_band_from_frequency(frequency), band);
+    fn iw_info_preserves_primary_frequency_for_overlapping_channels() {
+        for (channel, frequency) in [(5, 2432), (149, 5745), (5, 5975), (37, 6135), (149, 6695), (2, 5935)] {
+            let output = format!(
+                "Interface wl0\n\ttype AP\n\tchannel {} ({} MHz), width: 320 MHz, center1: 6105 MHz\n",
+                channel, frequency
+            );
+            assert_eq!(
+                WifiRadioInfo::from_iw_info(&output),
+                Some(WifiRadioInfo {
+                    channel,
+                    frequency_mhz: frequency
+                }),
+                "{output}"
+            );
         }
-        assert_eq!(parse_wifi_frequency("channel 36"), None);
-        assert_eq!(parse_wifi_frequency("channel 36 (invalid MHz)"), None);
-        assert_eq!(wifi_band_from_frequency(0), "");
     }
 
     #[test]
-    fn event_payload_includes_uplink_and_radio_details() {
+    fn absent_or_invalid_iw_data_never_invents_a_frequency() {
+        for output in [
+            "",
+            "Interface wlan0\n\ttype AP",
+            "channel invalid (5975 MHz)",
+            "channel 0 (5975 MHz)",
+        ] {
+            assert_eq!(WifiRadioInfo::from_iw_info(output), None);
+        }
+        for output in ["channel 5", "channel 5 (bad MHz), width: 80 MHz, center1: 5985 MHz"] {
+            assert_eq!(
+                WifiRadioInfo::from_iw_info(output),
+                Some(WifiRadioInfo {
+                    channel: 5,
+                    frequency_mhz: 0
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn detected_radios_identify_wifi_without_driver_name_assumptions() {
         let manager = DeviceManager::new(
             "br-lan".into(),
             SubnetInfo {
-                interface_ip: [10, 10, 1, 1],
+                interface_ip: [192, 168, 1, 1],
                 subnet_mask: [255, 255, 255, 0],
                 interface_mac: [2, 0, 0, 0, 0, 1],
                 ipv6_addresses: Vec::new(),
@@ -1046,35 +912,19 @@ mod tests {
             false,
         );
         let mac = [2, 0, 0, 0, 0, 2];
-        manager.devices.lock().unwrap().insert(mac, UnifiedDevice::new(mac));
-        for (interface, connection, channel, frequency, band) in [
-            ("eth2", "wired", 0, 0, ""),
-            ("eth3", "wired", 0, 0, ""),
-            ("phy0-ap0", "wifi", 1, 2412, "2.4 GHz"),
-            ("phy1-ap0", "wifi", 36, 5180, "5 GHz"),
-            ("phy2-ap0", "wifi", 1, 5955, "6 GHz"),
-        ] {
+        for interface in ["wl0", "ra0", "phy2-ap0", "wlan2"] {
             manager.bridge_port_map.lock().unwrap().insert(mac, interface.into());
-            manager.wifi_channel_map.lock().unwrap().insert(interface.into(), channel);
-            manager.wifi_frequency_map.lock().unwrap().insert(interface.into(), frequency);
-            for event in ["online", "offline"] {
-                let connection_type = manager.resolve_connection_type(&mac);
-                let payload = manager.build_neighbor_event_payload(&mac, event, 123, connection_type).unwrap();
-                let json = serde_json::to_value(payload).unwrap();
-                assert_eq!(json["event"], event);
-                assert_eq!(json["connection_type"], connection);
-                assert_eq!(json["uplink"], interface);
-                assert_eq!(json["wifi_channel"], channel);
-                assert_eq!(json["wifi_frequency_mhz"], frequency);
-                assert_eq!(json["wifi_band"], band);
-            }
+            manager.wifi_radio_map.lock().unwrap().insert(
+                interface.into(),
+                WifiRadioInfo {
+                    channel: 5,
+                    frequency_mhz: 5975,
+                },
+            );
+            assert_eq!(manager.resolve_connection_type(&mac), "wifi");
         }
-        manager.bridge_port_map.lock().unwrap().clear();
-        let payload = manager.build_neighbor_event_payload(&mac, "offline", 123, "wifi".into()).unwrap();
-        assert_eq!(payload.uplink, "");
-        assert_eq!(payload.wifi_channel, 0);
-        assert_eq!(payload.wifi_frequency_mhz, 0);
-        assert_eq!(payload.wifi_band, "");
+        manager.bridge_port_map.lock().unwrap().insert(mac, "lan1".into());
+        assert_eq!(manager.resolve_connection_type(&mac), "wired");
     }
 
     #[test]

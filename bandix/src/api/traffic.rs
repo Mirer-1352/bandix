@@ -1,15 +1,19 @@
 use super::{ApiResponse, HttpRequest, HttpResponse};
 use crate::command::Options;
-use crate::storage::quota::{TrafficQuota, TrafficQuotaManager, TrafficQuotaStatus};
-use crate::storage::traffic::{self, LongTermRingManager, RealtimeRingManager, ScheduledRateLimit, TimeSlot, save_all_scheduled_limits};
+use crate::storage::quota::{QuotaMode, TrafficQuota, TrafficQuotaLimits, TrafficQuotaManager, TrafficQuotaStatus};
+use crate::storage::traffic::{self, save_all_scheduled_limits, LongTermRingManager, RealtimeRingManager, ScheduledRateLimit, TimeSlot};
 use crate::utils::format_utils::{format_bytes, format_mac};
+use bandix_common::quota::QuotaThresholds;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(test)]
+mod tests;
 
 /// 设备信息，用于 API 响应
 #[derive(Serialize, Deserialize)]
@@ -27,6 +31,9 @@ pub struct DeviceInfo {
     pub uplink: String,
     #[serde(rename = "w_ch")]
     pub wifi_channel: u32,
+    /// Primary Wi-Fi frequency in MHz; 0 when unavailable or not Wi-Fi.
+    #[serde(rename = "w_freq", default)]
+    pub wifi_frequency_mhz: u32,
 
     #[serde(rename = "t_rx_b")]
     pub total_rx_bytes: u64,
@@ -324,18 +331,47 @@ pub struct DeleteDeviceRequest {
     pub mac: String,
 }
 
+#[derive(Deserialize)]
+pub struct BatchDeleteDevicesRequest {
+    pub macs: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct BatchDeleteDeviceFailure {
+    pub mac: String,
+    pub message: String,
+}
+
+#[derive(Default, Serialize)]
+pub struct BatchDeleteDevicesResponse {
+    pub deleted: Vec<String>,
+    pub not_found: Vec<String>,
+    pub failed: Vec<BatchDeleteDeviceFailure>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct SetTrafficQuotaRequest {
     pub mac: String,
+    /// Legacy requests select combined mode. Directional mode must be explicit.
+    #[serde(default)]
+    pub mode: QuotaMode,
     /// Bytes allowed in the local minute/calendar periods. 0 = unlimited.
     #[serde(default)]
-    pub minute_bytes: u64,
-    pub hourly_bytes: u64,
-    pub daily_bytes: u64,
-    pub weekly_bytes: u64,
-    pub monthly_bytes: u64,
+    pub minute_bytes: Option<u64>,
+    #[serde(default)]
+    pub hourly_bytes: Option<u64>,
+    #[serde(default)]
+    pub daily_bytes: Option<u64>,
+    #[serde(default)]
+    pub weekly_bytes: Option<u64>,
+    #[serde(default)]
+    pub monthly_bytes: Option<u64>,
     /// Lifetime bytes since this device quota was first created. 0 = unlimited.
-    pub total_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    /// Omitted directions retain their configured limits; an empty object clears them.
+    pub upload: Option<TrafficQuotaLimits>,
+    pub download: Option<TrafficQuotaLimits>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -346,6 +382,8 @@ pub struct DeleteTrafficQuotaRequest {
 #[derive(Serialize)]
 pub struct TrafficQuotasResponse {
     pub quotas: Vec<TrafficQuotaStatus>,
+    pub supports_directional: bool,
+    pub supports_quota_modes: bool,
 }
 
 #[derive(Clone)]
@@ -400,6 +438,7 @@ impl TrafficApiHandler {
     pub fn supported_routes(&self) -> Vec<&'static str> {
         vec![
             "/api/traffic/devices",
+            "/api/traffic/devices/batch",
             "/api/traffic/limits/schedule",
             "/api/traffic/metrics",
             "/api/traffic/bindings",
@@ -418,6 +457,10 @@ impl TrafficApiHandler {
             "/api/traffic/devices" => match request.method.as_str() {
                 "GET" => self.handle_devices(request).await,
                 "DELETE" => self.handle_delete_device(request).await,
+                _ => Ok(HttpResponse::error(405, "Method not allowed".to_string())),
+            },
+            "/api/traffic/devices/batch" => match request.method.as_str() {
+                "DELETE" => self.handle_batch_delete_devices(request).await,
                 _ => Ok(HttpResponse::error(405, "Method not allowed".to_string())),
             },
             "/api/traffic/bindings" => match request.method.as_str() {
@@ -619,7 +662,11 @@ impl TrafficApiHandler {
 
     async fn handle_traffic_quotas_get(&self) -> Result<HttpResponse, anyhow::Error> {
         let quotas = self.traffic_quota_manager.lock().unwrap().statuses(&chrono::Local::now());
-        let response = ApiResponse::success(TrafficQuotasResponse { quotas });
+        let response = ApiResponse::success(TrafficQuotasResponse {
+            quotas,
+            supports_directional: true,
+            supports_quota_modes: true,
+        });
         Ok(HttpResponse::ok(serde_json::to_string(&response)?))
     }
 
@@ -628,15 +675,19 @@ impl TrafficApiHandler {
         let req: SetTrafficQuotaRequest = serde_json::from_str(body)?;
         let mac = crate::utils::network_utils::parse_mac_address(&req.mac)?;
         let mut manager = self.traffic_quota_manager.lock().unwrap();
+        let previous = manager.quota(&mac).unwrap_or_default();
         manager.set_quota(
             mac,
             TrafficQuota {
-                minute_bytes: req.minute_bytes,
-                hourly_bytes: req.hourly_bytes,
-                daily_bytes: req.daily_bytes,
-                weekly_bytes: req.weekly_bytes,
-                monthly_bytes: req.monthly_bytes,
-                total_bytes: req.total_bytes,
+                mode: req.mode,
+                minute_bytes: req.minute_bytes.unwrap_or(previous.minute_bytes),
+                hourly_bytes: req.hourly_bytes.unwrap_or(previous.hourly_bytes),
+                daily_bytes: req.daily_bytes.unwrap_or(previous.daily_bytes),
+                weekly_bytes: req.weekly_bytes.unwrap_or(previous.weekly_bytes),
+                monthly_bytes: req.monthly_bytes.unwrap_or(previous.monthly_bytes),
+                total_bytes: req.total_bytes.unwrap_or(previous.total_bytes),
+                upload: req.upload.unwrap_or(previous.upload),
+                download: req.download.unwrap_or(previous.download),
             },
             &chrono::Local::now(),
         );
@@ -689,7 +740,6 @@ impl TrafficApiHandler {
             }
         };
 
-
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::from_secs(0))
@@ -699,7 +749,7 @@ impl TrafficApiHandler {
 
         let bindings_map = self.hostname_bindings.lock().unwrap();
         let bridge_port_map = self.device_manager.get_bridge_port_map_snapshot();
-        let wifi_channel_map = self.device_manager.get_wifi_channel_map_snapshot();
+        let wifi_radio_map = self.device_manager.get_wifi_radio_map_snapshot();
 
         // 从设备管理器收集所有设备（包括在线和离线设备）
         let all_devices = self.device_manager.get_all_devices_with_mac();
@@ -737,10 +787,10 @@ impl TrafficApiHandler {
                 let connection_type = self.device_manager.resolve_connection_type(&mac);
 
                 let uplink = bridge_port_map.get(&mac).cloned().unwrap_or_default();
-                let wifi_channel = if connection_type == "wifi" {
-                    wifi_channel_map.get(&uplink).copied().unwrap_or(0)
+                let radio = if connection_type == "wifi" {
+                    wifi_radio_map.get(&uplink).copied().unwrap_or_default()
                 } else {
-                    0
+                    crate::device::WifiRadioInfo::default()
                 };
 
                 // 计算指定时间段的流量
@@ -811,7 +861,10 @@ impl TrafficApiHandler {
                             log::debug!("MAC {}: no active current-hour increments found", format_mac(&mac));
                         }
                     } else {
-                        log::debug!("MAC {}: query does not overlap current hour, skip accumulator", format_mac(&mac));
+                        log::debug!(
+                            "MAC {}: query does not overlap current hour, skip accumulator",
+                            format_mac(&mac)
+                        );
                     }
 
                     log::debug!(
@@ -843,8 +896,6 @@ impl TrafficApiHandler {
                     )
                 };
 
-                
-
                 let device_info = DeviceInfo {
                     ip: ip_str,
                     ipv6_addresses,
@@ -852,7 +903,8 @@ impl TrafficApiHandler {
                     hostname,
                     connection_type,
                     uplink,
-                    wifi_channel,
+                    wifi_channel: radio.channel,
+                    wifi_frequency_mhz: radio.frequency_mhz,
                     total_rx_bytes: final_total_rx_bytes,
                     total_tx_bytes: final_total_tx_bytes,
                     total_rx_rate: device.total_rx_rate(),
@@ -905,8 +957,73 @@ impl TrafficApiHandler {
         let req: DeleteDeviceRequest = serde_json::from_str(body)?;
         let mac = crate::utils::network_utils::parse_mac_address(&req.mac)?;
 
-        if !self.device_manager.remove_device(&mac) {
+        if !self.delete_device(mac)? {
             return Ok(HttpResponse::error(404, "Device not found".to_string()));
+        }
+
+        let body = serde_json::to_string(&ApiResponse::success(()))?;
+        Ok(HttpResponse::ok(body))
+    }
+
+    async fn handle_batch_delete_devices(&self, request: &HttpRequest) -> Result<HttpResponse, anyhow::Error> {
+        let Some(body) = request.body.as_deref() else {
+            return Ok(HttpResponse::error(400, "Missing request body".to_string()));
+        };
+        let req: BatchDeleteDevicesRequest = match serde_json::from_str(body) {
+            Ok(req) => req,
+            Err(error) => return Ok(HttpResponse::error(400, format!("Invalid request body: {}", error))),
+        };
+        if req.macs.is_empty() || req.macs.len() > 1000 {
+            return Ok(HttpResponse::error(
+                400,
+                "macs must contain between 1 and 1000 MAC addresses".to_string(),
+            ));
+        }
+
+        // Validate the entire request before deleting anything. Deduplicate by
+        // parsed address so different letter cases identify the same device.
+        let mut seen = HashSet::new();
+        let mut macs = Vec::new();
+        for (index, value) in req.macs.iter().enumerate() {
+            let mac = match crate::utils::network_utils::parse_mac_address(value) {
+                Ok(mac) => mac,
+                Err(_) => {
+                    return Ok(HttpResponse::error(
+                        400,
+                        format!("Invalid MAC address at macs[{}]: {}", index, value),
+                    ))
+                }
+            };
+            if seen.insert(mac) {
+                macs.push(mac);
+            }
+        }
+
+        let mut response = BatchDeleteDevicesResponse::default();
+        for mac in macs {
+            let formatted = format_mac(&mac);
+            match self.delete_device(mac) {
+                Ok(true) => response.deleted.push(formatted),
+                Ok(false) => response.not_found.push(formatted),
+                Err(error) => {
+                    log::error!("Failed to delete device {}: {}", formatted, error);
+                    response.failed.push(BatchDeleteDeviceFailure {
+                        mac: formatted,
+                        message: error.to_string(),
+                    });
+                }
+            }
+        }
+
+        let body = serde_json::to_string(&ApiResponse::success(response))?;
+        Ok(HttpResponse::ok(body))
+    }
+
+    /// Shared cleanup for single and batch deletion. A cleanup error may occur
+    /// after some state has already been removed; deletion is not transactional.
+    fn delete_device(&self, mac: [u8; 6]) -> Result<bool, anyhow::Error> {
+        if !self.device_manager.remove_device(&mac) {
+            return Ok(false);
         }
 
         self.realtime_manager.remove_device(&mac);
@@ -955,19 +1072,35 @@ impl TrafficApiHandler {
                 let ptr = std::sync::Arc::as_ptr(ingress_ebpf) as *const aya::Ebpf as *mut aya::Ebpf;
                 &mut *ptr
             };
-            if let Ok(mut mac_traffic) = aya::maps::HashMap::<_, [u8; 6], [u64; 4]>::try_from(ebpf_mut.map_mut("MAC_TRAFFIC").ok_or_else(|| anyhow::anyhow!("MAC_TRAFFIC map not found"))?) {
+            if let Ok(mut mac_traffic) = aya::maps::HashMap::<_, [u8; 6], [u64; 4]>::try_from(
+                ebpf_mut
+                    .map_mut("MAC_TRAFFIC")
+                    .ok_or_else(|| anyhow::anyhow!("MAC_TRAFFIC map not found"))?,
+            ) {
                 let _ = mac_traffic.remove(&mac);
             }
-            if let Ok(mut mac_rate_limits) = aya::maps::HashMap::<_, [u8; 6], [u64; 2]>::try_from(ebpf_mut.map_mut("MAC_RATE_LIMITS").ok_or_else(|| anyhow::anyhow!("MAC_RATE_LIMITS map not found"))?) {
+            if let Ok(mut mac_rate_limits) = aya::maps::HashMap::<_, [u8; 6], [u64; 2]>::try_from(
+                ebpf_mut
+                    .map_mut("MAC_RATE_LIMITS")
+                    .ok_or_else(|| anyhow::anyhow!("MAC_RATE_LIMITS map not found"))?,
+            ) {
                 let _ = mac_rate_limits.remove(&mac);
             }
-            if let Ok(mut rate_buckets) = aya::maps::HashMap::<_, [u8; 6], [u64; 3]>::try_from(ebpf_mut.map_mut("RATE_BUCKETS").ok_or_else(|| anyhow::anyhow!("RATE_BUCKETS map not found"))?) {
+            if let Ok(mut rate_buckets) = aya::maps::HashMap::<_, [u8; 6], [u64; 3]>::try_from(
+                ebpf_mut
+                    .map_mut("RATE_BUCKETS")
+                    .ok_or_else(|| anyhow::anyhow!("RATE_BUCKETS map not found"))?,
+            ) {
                 let _ = rate_buckets.remove(&mac);
             }
-            if let Ok(mut quota_blocked) = aya::maps::HashMap::<_, [u8; 6], u8>::try_from(ebpf_mut.map_mut("MAC_QUOTA_BLOCKED").ok_or_else(|| anyhow::anyhow!("MAC_QUOTA_BLOCKED map not found"))?) {
+            if let Ok(mut quota_blocked) = aya::maps::HashMap::<_, [u8; 6], u8>::try_from(
+                ebpf_mut
+                    .map_mut("MAC_QUOTA_BLOCKED")
+                    .ok_or_else(|| anyhow::anyhow!("MAC_QUOTA_BLOCKED map not found"))?,
+            ) {
                 let _ = quota_blocked.remove(&mac);
             }
-            if let Ok(mut quota_thresholds) = aya::maps::HashMap::<_, [u8; 6], [u64; 6]>::try_from(
+            if let Ok(mut quota_thresholds) = aya::maps::HashMap::<_, [u8; 6], QuotaThresholds>::try_from(
                 ebpf_mut
                     .map_mut("MAC_QUOTA_THRESHOLDS")
                     .ok_or_else(|| anyhow::anyhow!("MAC_QUOTA_THRESHOLDS map not found"))?,
@@ -977,9 +1110,7 @@ impl TrafficApiHandler {
         }
 
         log::info!("Device deleted: {}", format_mac(&mac));
-        let api_response = ApiResponse::success(());
-        let body = serde_json::to_string(&api_response)?;
-        Ok(HttpResponse::ok(body))
+        Ok(true)
     }
 
     async fn handle_metrics(&self, request: &HttpRequest) -> Result<HttpResponse, anyhow::Error> {
@@ -1145,12 +1276,7 @@ impl TrafficApiHandler {
         let mac = crate::utils::network_utils::parse_mac_address(&set_request.mac)?;
         let time_slot = TimeSlot::try_from(&set_request.time_slot).map_err(|e| anyhow::anyhow!("Invalid time slot: {}", e))?;
 
-        let scheduled_limit = ScheduledRateLimit::new(
-            mac,
-            time_slot,
-            set_request.wan_rx_rate_limit,
-            set_request.wan_tx_rate_limit,
-        );
+        let scheduled_limit = ScheduledRateLimit::new(mac, time_slot, set_request.wan_rx_rate_limit, set_request.wan_tx_rate_limit);
 
         {
             let mut srl = self.scheduled_rate_limits.lock().unwrap();
@@ -1212,7 +1338,10 @@ impl TrafficApiHandler {
             let mut srl = self.scheduled_rate_limits.lock().unwrap();
             let found = srl.iter().any(|r| r.id == scheduled_limit.id);
             if !found {
-                return Ok(HttpResponse::error(404, format!("Rule with id {} not found", scheduled_limit.id)));
+                return Ok(HttpResponse::error(
+                    404,
+                    format!("Rule with id {} not found", scheduled_limit.id),
+                ));
             }
             srl.retain(|r| r.id != scheduled_limit.id);
             srl.push(scheduled_limit.clone());
@@ -1258,7 +1387,10 @@ impl TrafficApiHandler {
             let mut srl = self.scheduled_rate_limits.lock().unwrap();
             deleted_rule = srl.iter().find(|r| r.id == delete_request.id).cloned();
             if deleted_rule.is_none() {
-                return Ok(HttpResponse::error(404, format!("Rule with id {} not found", delete_request.id)));
+                return Ok(HttpResponse::error(
+                    404,
+                    format!("Rule with id {} not found", delete_request.id),
+                ));
             }
             srl.retain(|r| r.id != delete_request.id);
             save_all_scheduled_limits(self.options.data_dir(), &srl)?;

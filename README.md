@@ -6,6 +6,7 @@ Bandix is a network traffic monitoring tool based on eBPF technology, developed 
 
 ## Main Features
 
+- **[Device event webhooks](DEVICE_EVENTS.md)**: Send online, offline and uplink change notifications with the observed bridge port, Wi-Fi channel, frequency and band via `--traffic-event-url`.
 - **Based on eBPF Technology**: Efficiently monitor network traffic without modifying kernel code
 - **Multi-module Monitoring**: Supports traffic monitoring, connection statistics, and DNS monitoring
 - **Dual-mode Interface**: Supports both terminal and Web interface display modes
@@ -47,6 +48,7 @@ sudo ./bandix --iface <network_interface_name> [options]
 ### Command-line Options
 
 - **--iface**: Network interface to monitor (required)
+- **--host**: Web server listening IPv4 or IPv6 address. Default: `127.0.0.1` (debug and release). Use `0.0.0.0` or `::` to listen on all IPv4 or IPv6 interfaces.
 - **--port**: Web server listening port. Default: `8686`
 - **--data-dir**: Data directory (ring files and rate limit configurations will be stored here). Default: `bandix-data`
 - **--log-level**: Log level: trace, debug, info, warn, error (default: info). Web and DNS logs are always at DEBUG level.
@@ -75,6 +77,9 @@ sudo ./bandix --iface br-lan --enable-dns
 # Enable all monitoring modules
 sudo ./bandix --iface br-lan --enable-traffic --enable-connection --enable-dns
 
+# Listen on a specific address (the HTTP API has no authentication; restrict access to trusted clients)
+sudo ./bandix --iface br-lan --host 192.168.2.1 --enable-connection
+
 # Custom port and data directory
 sudo ./bandix --iface br-lan --port 8080 --data-dir /var/lib/bandix --enable-traffic --enable-connection --enable-dns
 
@@ -86,6 +91,26 @@ sudo ./bandix --iface br-lan --tc-priority 10 --enable-traffic
 ```
 
 ## API Endpoints
+
+### System Information API
+
+#### GET /api/system/info
+
+Read-only endpoint returning only the running Bandix Server version. The version is taken from `bandix/Cargo.toml` at compile time. Available regardless of which monitoring modules are enabled. Other HTTP methods return 405.
+
+```sh
+curl http://127.0.0.1:8686/api/system/info
+```
+
+```json
+{
+  "status": "success",
+  "data": {
+    "version": "0.12.11"
+  },
+  "message": null
+}
+```
 
 ### Traffic Monitoring API
 
@@ -104,6 +129,9 @@ Get real-time traffic statistics for all devices.
         "mac": "00:11:22:33:44:55",
         "host": "MyDevice",
         "conn": "wifi",
+        "uplink": "phy2-ap0",
+        "w_ch": 5,
+        "w_freq": 5975,
         "t_rx_b": 1024,
         "t_tx_b": 2048,
         "t_rx_r": 100,
@@ -126,6 +154,38 @@ Get real-time traffic statistics for all devices.
 ```
 
 **Fields:** `d`=devices; `ip4`=IPv4; `ip6`=IPv6 list; `host`=hostname; `conn`=connection type; `t_rx_b`/`t_tx_b`=total bytes; `t_rx_r`/`t_tx_r`=total rate; `w_rx_l`/`w_tx_l`=WAN limits; `l_*`=LAN; `w_*`=WAN; `last`=last online timestamp (ms).
+
+`uplink` identifies the ingress interface; `w_ch` is the primary Wi-Fi channel; `w_freq` is its actual frequency in MHz, or `0` for non-Wi-Fi/unknown. Both are read from `iw dev <interface> info` and refreshed approximately every 30 seconds. Clients must determine the band from `w_freq`: channel numbers overlap across bands (6 GHz channel 5 is 5975 MHz). Treat the band as unknown when older servers omit `w_freq`.
+
+#### DELETE /api/traffic/devices/batch
+
+Delete devices by MAC address using the same cleanup as `DELETE /api/traffic/devices` (single-device body: `{"mac":"00:11:22:33:44:55"}`). Removes device records, realtime and long-term traffic history, hostname bindings, rate-limit whitelist entries, scheduled limits, quotas and usage, and eBPF traffic/limit state. DNS query records are retained.
+
+```sh
+curl -X DELETE http://127.0.0.1:8686/api/traffic/devices/batch \
+  -H 'Content-Type: application/json' \
+  -d '{"macs":["00:11:22:33:44:55","00:11:22:33:44:66"]}'
+```
+
+**Example response (HTTP 200):**
+
+```json
+{
+  "status": "success",
+  "data": {
+    "deleted": ["00:11:22:33:44:55"],
+    "not_found": ["00:11:22:33:44:66"],
+    "failed": []
+  },
+  "message": null
+}
+```
+
+- `macs` must contain 1–1000 MAC addresses. Missing bodies, malformed JSON, empty or oversized lists, and invalid MAC addresses return HTTP 400 before any deletion.
+- Addresses are deduplicated by their parsed value, including case variants, and returned in lowercase. Each result list preserves request order.
+- Valid batches return HTTP 200. `deleted` lists successful deletions, `not_found` lists missing devices, and `failed` contains cleanup errors (`{"mac":"...","message":"..."}`). Top-level `success` means the batch was processed; callers must check `failed`.
+- Devices are processed individually; a cleanup failure does not stop subsequent deletions. Cleanup is not transactional: a failed item may already have lost some state.
+- Online devices may be rediscovered by background monitoring. Deletion does not block network access.
 
 #### GET /api/traffic/limits/schedule
 Get all scheduled rate limits for devices.
@@ -188,13 +248,30 @@ Delete a scheduled rate limit.
 }
 ```
 
+Traffic sizes and byte rates use binary prefixes (KiB, MiB, GiB and KiB/s, MiB/s, GiB/s), with a factor of 1024 per step. Bit rates use decimal prefixes (kbps, Mbps, Gbps), with a factor of 1000 per step. API values remain raw bytes or bytes per second; existing limits and usage are unchanged.
+
 #### GET /api/traffic/quotas
 
-Returns every device quota, current usage, exceeded periods, and blocking state. Usage is WAN download plus upload. Minute/hour/day/week/month periods follow the router's local calendar (weeks start on Monday); lifetime usage never resets automatically.
+The response includes `data.supports_directional: true` and `data.supports_quota_modes: true`. The latter advertises mutually exclusive quota modes, including when no quotas exist. Each quota reports `mode` as `combined` or `directional`.
+
+Returns every device quota, current usage, exceeded periods, and blocking state. WAN upload and download are counted independently in `upload` and `download`; the top-level fields retain their legacy combined meaning. Each direction contains limits, `*_used_bytes`, `blocked`, and `exceeded_periods`. Top-level `blocked` means at least one direction is blocked; top-level `exceeded_periods` lists combined limits that were reached. Minute/hour/day/week/month periods follow the router's local calendar (weeks start on Monday); lifetime usage never resets automatically.
 
 #### POST /api/traffic/quotas
 
 Creates or updates a device quota. All values are bytes and `0` means unlimited for that period. Usage begins when the quota is first created and is retained when limits are updated. `PUT` accepts the same request.
+
+The default `mode` is `combined`, including requests from legacy clients that omit it. Set `mode: "directional"` and use `upload` and `download` to configure independent limits. Each accepts `minute_bytes`, `hourly_bytes`, `daily_bytes`, `weekly_bytes`, `monthly_bytes`, and `total_bytes`; omitted fields inside a supplied direction default to zero. For example, allow 1 GiB of uploads and 5 GiB of downloads per day:
+
+```json
+{
+  "mac": "00:11:22:33:44:55",
+  "mode": "directional",
+  "upload": { "daily_bytes": 1073741824 },
+  "download": { "daily_bytes": 5368709120 }
+}
+```
+
+Within directional mode, an omitted direction retains its current limits; `{ "mode": "directional", "upload": {} }` clears upload limits without clearing usage. Within combined mode, omitted top-level limits retain their values. Saving either mode clears the inactive mode’s limits, while retaining all usage counters. Modes never apply simultaneously. The following legacy combined configuration remains supported:
 
 ```json
 {
@@ -208,7 +285,9 @@ Creates or updates a device quota. All values are bytes and `0` means unlimited 
 }
 ```
 
-Reaching any non-zero limit blocks that device's IPv4 and IPv6 WAN upload and download without affecting LAN traffic. Enforcement uses absolute WAN-byte thresholds in the TC eBPF program, so packets are checked in the kernel rather than waiting for the one-second userspace sampling cycle. The packet that crosses a threshold is allowed; subsequent packets are dropped, limiting normal overshoot to roughly one packet (or a small number of concurrently processed packets).
+Reaching an upload limit blocks only WAN upload; reaching a download limit blocks only WAN download. A combined limit blocks both directions. Combined and directional limits are mutually exclusive, enforced by the service even if a client submits both sets. IPv4 and IPv6 are covered; LAN traffic is unaffected. Enforcement uses absolute WAN-byte thresholds in the TC eBPF program, so packets are checked in the kernel rather than waiting for the one-second userspace sampling cycle. The packet that crosses a threshold is allowed; subsequent packets are dropped, limiting normal overshoot to roughly one packet (or a small number of concurrently processed packets).
+
+Limits and directional usage survive restarts in quota storage schema version 2. Version 1 files are migrated automatically: existing combined limits and usage are retained, while directional counters start at zero because historical combined usage cannot be split accurately. Existing clients can continue to manage combined limits; independent controls require a client that explicitly selects directional mode and sends the direction objects. Stored quotas without a mode default to combined on load; inactive limits are cleared. Older services support the legacy combined fields; clients must check `supports_quota_modes` before offering directional mode.
 
 #### DELETE /api/traffic/quotas
 

@@ -9,6 +9,7 @@ use aya::maps::Array;
 use clap::{Args, Parser};
 use log::info;
 use log::LevelFilter;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::signal;
@@ -58,6 +59,13 @@ impl TcBackend {
 pub struct CommonArgs {
     #[clap(long, help = "Network interface to monitor (required)")]
     pub iface: String,
+
+    #[clap(
+        long,
+        default_value = "127.0.0.1",
+        help = "Web server listening IP address (IPv4 or IPv6)"
+    )]
+    pub host: IpAddr,
 
     #[clap(long, default_value = "8686", help = "Web server listening port")]
     pub port: u16,
@@ -147,7 +155,7 @@ pub struct TrafficArgs {
     #[clap(
         long,
         default_value = "",
-        help = "Export device online/offline events to a remote HTTP endpoint (POST JSON on state change). Empty = disabled."
+        help = "Export online, offline and uplink_changed device events via HTTP POST JSON. Empty = disabled."
     )]
     pub traffic_event_url: String,
 
@@ -213,6 +221,12 @@ pub struct DnsArgs {
 pub struct ConnectionArgs {
     #[clap(
         long,
+        default_value = "/usr/share/bandix-geoip",
+        help = "Directory for optional GeoIP databases"
+    )]
+    pub geoip_dir: std::path::PathBuf,
+    #[clap(
+        long,
         default_value = "false",
         help = "Enable connection statistics monitoring module"
     )]
@@ -242,6 +256,11 @@ impl Options {
     /// 从通用参数获取接口
     pub fn iface(&self) -> &str {
         &self.common.iface
+    }
+
+    /// 从通用参数获取监听地址
+    pub fn host(&self) -> IpAddr {
+        self.common.host
     }
 
     /// 从通用参数获取端口
@@ -403,10 +422,7 @@ fn parse_cidr(cidr: &str) -> Result<([u8; 4], [u8; 4]), anyhow::Error> {
     Ok((network_addr, subnet_mask))
 }
 
-pub fn build_allowed_ipv4_subnets(
-    subnet_info: &SubnetInfo,
-    additional_subnets: &str,
-) -> Vec<([u8; 4], [u8; 4])> {
+pub fn build_allowed_ipv4_subnets(subnet_info: &SubnetInfo, additional_subnets: &str) -> Vec<([u8; 4], [u8; 4])> {
     let mut subnets = Vec::new();
     let net: [u8; 4] = [
         subnet_info.interface_ip[0] & subnet_info.subnet_mask[0],
@@ -465,9 +481,7 @@ fn validate_arguments(opt: &Options) -> Result<(), anyhow::Error> {
         }
         _ => {
             if opt.tcx_anchor_ingress_id().is_some() || opt.tcx_anchor_egress_id().is_some() {
-                anyhow::bail!(
-                    "--tcx-anchor-ingress-id and --tcx-anchor-egress-id can only be used when --tc-order is before/after"
-                );
+                anyhow::bail!("--tcx-anchor-ingress-id and --tcx-anchor-egress-id can only be used when --tc-order is before/after");
             }
         }
     }
@@ -503,6 +517,37 @@ fn validate_arguments(opt: &Options) -> Result<(), anyhow::Error> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+
+    #[test]
+    fn default_host_is_ipv4_loopback() {
+        let options = Options::try_parse_from(["bandix", "--iface", "br-lan"]).unwrap();
+        assert_eq!(options.host(), "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(options.port(), 8686);
+    }
+
+    #[test]
+    fn custom_ipv4_and_ipv6_hosts_are_accepted() {
+        for host in ["0.0.0.0", "192.168.2.1", "::", "::1", "fd00::1"] {
+            let options = Options::try_parse_from(["bandix", "--iface", "br-lan", "--host", host, "--port", "8080"]).unwrap();
+            assert_eq!(options.host(), host.parse::<IpAddr>().unwrap());
+            assert_eq!(options.port(), 8080);
+        }
+    }
+
+    #[test]
+    fn invalid_hosts_are_rejected_before_startup() {
+        for host in ["localhost", "256.1.2.3", "127.0.0.1:8686", "[::1]", "192.168.1.0/24", ""] {
+            assert!(
+                Options::try_parse_from(["bandix", "--iface", "br-lan", "--host", host]).is_err(),
+                "{host}"
+            );
+        }
+    }
 }
 
 // 初始化共享的 eBPF 程序（被流量和 DNS 模块共同使用）
@@ -548,6 +593,37 @@ impl SubnetInfo {
             ipv6_addresses,
         })
     }
+}
+
+// 把接口当前的 IPv6 地址写入 IPV6_SUBNET_INFO 映射
+// 先写新条目再清掉多余槽位，避免刷新期间出现所有网段都未配置的空窗
+fn write_ipv6_subnets(
+    ipv6_subnet_info: &mut Array<aya::maps::MapData, [u8; 32]>,
+    ipv6_addresses: &[([u8; 16], u8)],
+) -> Result<(), anyhow::Error> {
+    for (idx, (ipv6_addr, prefix_len)) in ipv6_addresses.iter().enumerate().take(16) {
+        let mut subnet_data = [0u8; 32];
+        subnet_data[0..16].copy_from_slice(ipv6_addr);
+        subnet_data[16] = *prefix_len;
+        subnet_data[17] = 1;
+        ipv6_subnet_info.set(idx as u32, &subnet_data, 0)?;
+
+        let addr_type = crate::utils::network_utils::classify_ipv6_address(ipv6_addr);
+        log::info!(
+            "Configured IPv6 subnet {}: {}/{} [Type: {}, Network: {}]",
+            idx,
+            crate::utils::network_utils::format_ipv6_with_privacy(ipv6_addr),
+            prefix_len,
+            addr_type.type_name(),
+            addr_type.network_scope()
+        );
+    }
+
+    for idx in ipv6_addresses.len().min(16)..16 {
+        ipv6_subnet_info.set(idx as u32, &[0u8; 32], 0)?;
+    }
+
+    Ok(())
 }
 
 // 创建模块上下文：加载 eBPF 程序，配置内核映射，并创建上下文对象
@@ -640,28 +716,31 @@ async fn create_module_contexts(
 
             // 配置 IPv6 子网信息映射
             let mut ipv6_subnet_info: Array<_, [u8; 32]> = Array::try_from(ebpf.take_map("IPV6_SUBNET_INFO").unwrap())?;
+            write_ipv6_subnets(&mut ipv6_subnet_info, &subnet_info.ipv6_addresses)?;
 
-            for i in 0..16 {
-                ipv6_subnet_info.set(i, &[0u8; 32], 0)?;
-            }
+            // WAN 掉线重拨后 ISP 下发的 PD 前缀可能变化，接口的 IPv6 地址随之更新。
+            // 映射只在启动时写一次的话，内核里留的是旧前缀，新前缀的包会被判为非本地而漏统计
+            // （IPv4 的 LAN 网段不随 WAN 变化，所以只有 IPv6 受影响）。这里定期比对并重写。
+            let refresh_iface = options.iface().to_string();
+            let mut known_ipv6_addresses = subnet_info.ipv6_addresses.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    interval.tick().await;
 
-            for (idx, (ipv6_addr, prefix_len)) in subnet_info.ipv6_addresses.iter().enumerate().take(16) {
-                let mut subnet_data = [0u8; 32];
-                subnet_data[0..16].copy_from_slice(ipv6_addr);
-                subnet_data[16] = *prefix_len;
-                subnet_data[17] = 1;
-                ipv6_subnet_info.set(idx as u32, &subnet_data, 0)?;
+                    let current = crate::utils::network_utils::get_interface_ipv6_info(&refresh_iface);
+                    if current == known_ipv6_addresses {
+                        continue;
+                    }
 
-                let addr_type = crate::utils::network_utils::classify_ipv6_address(ipv6_addr);
-                log::info!(
-                    "Configured IPv6 subnet {}: {}/{} [Type: {}, Network: {}]",
-                    idx,
-                    crate::utils::network_utils::format_ipv6_with_privacy(ipv6_addr),
-                    prefix_len,
-                    addr_type.type_name(),
-                    addr_type.network_scope()
-                );
-            }
+                    log::info!("IPv6 addresses of {} changed, reconfiguring subnet info maps...", refresh_iface);
+                    match write_ipv6_subnets(&mut ipv6_subnet_info, &current) {
+                        Ok(()) => known_ipv6_addresses = current,
+                        Err(e) => log::warn!("Failed to reconfigure IPv6 subnet info: {}", e),
+                    }
+                }
+            });
         }
 
         Some(ebpf)
@@ -808,11 +887,7 @@ fn start_hostname_refresh_task(
     })
 }
 
-fn start_neighbor_flush_task(
-    iface: String,
-    interval_secs: u64,
-    shutdown_notify: Arc<tokio::sync::Notify>,
-) -> tokio::task::JoinHandle<()> {
+fn start_neighbor_flush_task(iface: String, interval_secs: u64, shutdown_notify: Arc<tokio::sync::Notify>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(interval_secs));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -893,7 +968,10 @@ async fn run_service(options: &Options) -> Result<(), anyhow::Error> {
     let module_contexts = create_module_contexts(options, &subnet_info, &shared_hostname_bindings, Arc::clone(&device_manager)).await?;
 
     // 初始化模块
-    let mut monitor_manager = MonitorManager::from_contexts(&module_contexts);
+    let mut monitor_manager = MonitorManager::from_contexts(
+        &module_contexts,
+        crate::geoip::GeoIpManager::new(options.connection.geoip_dir.clone()),
+    );
     monitor_manager.init_modules(&module_contexts).await?;
 
     // 启动 Web 服务器
