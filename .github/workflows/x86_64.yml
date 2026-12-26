@@ -90,6 +90,22 @@ jobs:
           tar -xzf "$package.tar.gz" -C "$RUNNER_TEMP/check"
           "$RUNNER_TEMP/check/$package/bandix" --version
 
+      - name: Verify the packaged daemon, eBPF and webhooks on an isolated bridge
+        run: |
+          if ! command -v brctl > /dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bridge-utils
+          fi
+          ns="bandix-$GITHUB_RUN_ID"
+          sudo ip netns add "$ns"
+          trap 'sudo ip netns del "$ns"' EXIT
+          sudo ip netns exec "$ns" python3 -I -u .github/scripts/check_device_events.py "$RUNNER_TEMP"/check/*/bandix
+
+      - name: Verify live GeoIP download, reload and update check
+        run: |
+          cargo test --locked -p bandix --bin bandix -- --ignored --exact \
+            geoip::tests::live_country_asn_download_progress_reload_and_update_check --nocapture
+
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: bandix-x86_64
